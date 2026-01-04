@@ -6,7 +6,12 @@ import time
 import threading
 from typing import Optional, Dict, Any
 import serial  # type: ignore
-from pymodbus.client import ModbusSerialClient, ModbusTcpClient
+try:
+    # pymodbus 3.x
+    from pymodbus.client import ModbusSerialClient, ModbusTcpClient
+except ImportError:
+    # pymodbus 2.x
+    from pymodbus.client.sync import ModbusSerialClient, ModbusTcpClient  # type: ignore
 import socket
 
 # 协议常量

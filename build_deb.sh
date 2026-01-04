@@ -49,13 +49,17 @@ cp debian/inchiptz.service ${BUILD_DIR}/etc/systemd/system/
 
 # 设置文件权限
 echo "设置文件权限..."
+chmod 755 ${BUILD_DIR}/DEBIAN
+chmod 755 ${BUILD_DIR}/DEBIAN/postinst
+chmod 755 ${BUILD_DIR}/DEBIAN/prerm
+chmod 644 ${BUILD_DIR}/DEBIAN/control
 chmod 755 ${BUILD_DIR}/usr/share/inchiptz/api_server.py
 chmod 644 ${BUILD_DIR}/usr/share/inchiptz/*.py
 chmod 644 ${BUILD_DIR}/etc/systemd/system/inchiptz.service
 
 # 构建deb包
 echo "构建deb包..."
-dpkg-deb --build ${BUILD_DIR}
+dpkg-deb --build --root-owner-group ${BUILD_DIR}
 
 # 移动到输出目录
 echo "移动deb包到当前目录..."

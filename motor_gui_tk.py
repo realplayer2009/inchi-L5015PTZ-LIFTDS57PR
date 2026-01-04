@@ -598,7 +598,7 @@ class MotorMonitorApp:
 
 def main():
     parser = argparse.ArgumentParser(description='电机监控GUI (Tkinter)')
-    parser.add_argument('--port', default='192.168.25.78:502', help='串口号或TCP地址:端口, 如192.168.25.78:502')
+    parser.add_argument('--port', default='192.168.0.61:50278', help='串口号或TCP地址:端口, 如192.168.25.78:502')
     parser.add_argument('--baud', type=int, default=115200, help='波特率(串口模式下有效)')
     parser.add_argument('--autostart', action='store_true', help='启动后自动开始监控')
     args = parser.parse_args()
