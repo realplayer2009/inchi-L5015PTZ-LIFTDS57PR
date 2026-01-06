@@ -30,6 +30,16 @@ class MotorMonitorApp:
         self.pitch_target_var = tk.StringVar()
         self.yaw_timer = None
         self.pitch_timer = None
+        self.suppress_trace = False  # 避免程序性写入触发trace重复发送
+
+        # 最近一次读取到的角度缓存，用于JOG相对调整
+        self.yaw_angle_deg: Optional[float] = None
+        self.pitch_angle_deg: Optional[float] = None
+        self.jog_step = 1.0  # 保留单步配置
+        self.jog_rate_deg_per_s = 10.0
+        self.jog_tick_ms = 200
+        self.jog_hold = {1: False, 2: False}
+        self.jog_jobs = {1: None, 2: None}
         
         # 温度缓存（保持最后一次数据）
         self.yaw_temperature = None
@@ -47,7 +57,8 @@ class MotorMonitorApp:
         self.send_interval_ms = 100
         
         self.root.title('云台电机监控')
-        self.root.geometry('550x600')
+        # 加大高度，确保底部 JOG 区域可见
+        self.root.geometry('550x720')
         self.root.resizable(False, False)
         
         self.init_ui()
@@ -210,6 +221,66 @@ class MotorMonitorApp:
         
         # 退出按钮
         self.exit_btn.pack(side=tk.LEFT, padx=5)
+
+        # JOG 控制区（底部）
+        jog_frame = tk.Frame(self.root)
+        jog_frame.pack(fill=tk.X, padx=10, pady=(5, 15))
+
+        self.jog_yaw_minus_btn = tk.Button(
+            jog_frame,
+            text='1号 JOG-',
+            font=('Arial', 11, 'bold'),
+            bg='#607D8B',
+            fg='white',
+            width=10,
+            height=2,
+            state=tk.DISABLED
+        )
+        self.jog_yaw_minus_btn.pack(side=tk.LEFT, padx=5)
+        self.jog_yaw_minus_btn.bind('<ButtonPress-1>', lambda e: self.jog_press(1, -1))
+        self.jog_yaw_minus_btn.bind('<ButtonRelease-1>', lambda e: self.jog_release(1))
+
+        self.jog_yaw_plus_btn = tk.Button(
+            jog_frame,
+            text='1号 JOG+',
+            font=('Arial', 11, 'bold'),
+            bg='#009688',
+            fg='white',
+            width=10,
+            height=2,
+            state=tk.DISABLED
+        )
+        self.jog_yaw_plus_btn.pack(side=tk.LEFT, padx=5)
+        self.jog_yaw_plus_btn.bind('<ButtonPress-1>', lambda e: self.jog_press(1, 1))
+        self.jog_yaw_plus_btn.bind('<ButtonRelease-1>', lambda e: self.jog_release(1))
+
+        self.jog_pitch_minus_btn = tk.Button(
+            jog_frame,
+            text='2号 JOG-',
+            font=('Arial', 11, 'bold'),
+            bg='#795548',
+            fg='white',
+            width=10,
+            height=2,
+            state=tk.DISABLED
+        )
+        self.jog_pitch_minus_btn.pack(side=tk.LEFT, padx=5)
+        self.jog_pitch_minus_btn.bind('<ButtonPress-1>', lambda e: self.jog_press(2, -1))
+        self.jog_pitch_minus_btn.bind('<ButtonRelease-1>', lambda e: self.jog_release(2))
+
+        self.jog_pitch_plus_btn = tk.Button(
+            jog_frame,
+            text='2号 JOG+',
+            font=('Arial', 11, 'bold'),
+            bg='#8BC34A',
+            fg='white',
+            width=10,
+            height=2,
+            state=tk.DISABLED
+        )
+        self.jog_pitch_plus_btn.pack(side=tk.LEFT, padx=5)
+        self.jog_pitch_plus_btn.bind('<ButtonPress-1>', lambda e: self.jog_press(2, 1))
+        self.jog_pitch_plus_btn.bind('<ButtonRelease-1>', lambda e: self.jog_release(2))
         
     def create_motor_display(self, parent: tk.Frame) -> dict:
         """创建电机数据显示组件"""
@@ -298,6 +369,7 @@ class MotorMonitorApp:
                     self.auto_read_btn.config(state=tk.NORMAL)
                     self.start_btn.config(state=tk.NORMAL)
                     self.random_btn.config(state=tk.NORMAL)
+                    self._set_jog_buttons_state(tk.NORMAL)
                     # 自动开始读取
                     self.start_monitoring()
                 else:
@@ -327,6 +399,7 @@ class MotorMonitorApp:
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.DISABLED)
         self.random_btn.config(state=tk.DISABLED)
+        self._set_jog_buttons_state(tk.DISABLED)
     
     def start_monitoring(self):
         """开始监控"""
@@ -365,6 +438,7 @@ class MotorMonitorApp:
             if 'temperature' in yaw_status and yaw_status['temperature'] not in (None, 0):
                 self.yaw_temperature = yaw_status['temperature']
                 self.yaw_temp_ts = time.time()
+            self.yaw_angle_deg = yaw_status.get('angle_deg', self.yaw_angle_deg)
             self._refresh_temperature_label(1)
         else:
             self.yaw_widgets['status'].config(text='读取失败', fg='red')
@@ -382,6 +456,7 @@ class MotorMonitorApp:
             if 'temperature' in pitch_status and pitch_status['temperature'] not in (None, 0):
                 self.pitch_temperature = pitch_status['temperature']
                 self.pitch_temp_ts = time.time()
+            self.pitch_angle_deg = pitch_status.get('angle_deg', self.pitch_angle_deg)
             self._refresh_temperature_label(2)
         else:
             self.pitch_widgets['status'].config(text='读取失败', fg='red')
@@ -469,6 +544,8 @@ class MotorMonitorApp:
 
     def on_angle_changed(self, motor_id: int, var: tk.StringVar):
         """角度输入框变化回调"""
+        if self.suppress_trace:
+            return
         # 取消之前的定时器
         if motor_id == 1 and self.yaw_timer:
             self.root.after_cancel(self.yaw_timer)
@@ -527,6 +604,10 @@ class MotorMonitorApp:
         try:
             result = self.comm.set_target_angle(motor_id, target_angle, speed_rpm=100)
             if result and result['success']:
+                if motor_id == 1:
+                    self.yaw_angle_deg = target_angle
+                else:
+                    self.pitch_angle_deg = target_angle
                 if widget['control_status']:
                     widget['control_status'].config(
                         text=f'✓ 已设置 {target_angle:+.1f}°',
@@ -552,6 +633,111 @@ class MotorMonitorApp:
             self.root.after(self.send_interval_ms, self._process_command_queue)
         else:
             self.command_sending = False
+
+    def jog_press(self, motor_id: int, direction: int):
+        """按下JOG按钮，启动持续旋转（10度/秒）"""
+        if not self.comm or not self.comm.available:
+            self.status_label.config(text=f'串口: {self.port} (未连接，无法JOG)')
+            return
+        if direction not in (-1, 1):
+            return
+        self.jog_hold[motor_id] = True
+        # 立即执行一次
+        self._jog_loop(motor_id, direction)
+
+    def jog_release(self, motor_id: int):
+        """松开JOG按钮，停止持续旋转"""
+        self.jog_hold[motor_id] = False
+        job = self.jog_jobs.get(motor_id)
+        if job:
+            self.root.after_cancel(job)
+            self.jog_jobs[motor_id] = None
+        # 发送停止命令 0x81
+        if self.comm and self.comm.available:
+            try:
+                self.comm.stop_motor(motor_id)
+            except Exception:
+                pass
+        widget = self.yaw_widgets if motor_id == 1 else self.pitch_widgets
+        if widget['control_status']:
+            widget['control_status'].config(text='已停止', fg='gray')
+
+    def _jog_loop(self, motor_id: int, direction: int):
+        """按住时周期性发送目标角度，实现恒速旋转"""
+        if not self.jog_hold.get(motor_id):
+            return
+        base_angle = self._get_current_angle(motor_id)
+        delta = direction * (self.jog_rate_deg_per_s * (self.jog_tick_ms / 1000.0))
+        target_angle = base_angle + delta
+
+        # 只更新缓存，不更新输入框（避免触发trace导致抖动）
+        if motor_id == 1:
+            self.yaw_angle_deg = target_angle
+        else:
+            self.pitch_angle_deg = target_angle
+
+        # 入队并触发发送
+        self.command_queue.append((motor_id, target_angle))
+        widget = self.yaw_widgets if motor_id == 1 else self.pitch_widgets
+        if widget['control_status']:
+            widget['control_status'].config(text='JOG发送中...', fg='orange')
+        if not self.command_sending:
+            self.command_sending = True
+            self.root.after(0, self._process_command_queue)
+
+        # 安排下一次
+        job = self.root.after(self.jog_tick_ms, lambda: self._jog_loop(motor_id, direction))
+        self.jog_jobs[motor_id] = job
+
+    def jog_motor(self, motor_id: int, delta_deg: float):
+        """相对步进控制，JOG+/JOG- 按钮触发"""
+        if not self.comm or not self.comm.available:
+            self.status_label.config(text=f'串口: {self.port} (未连接，无法JOG)')
+            return
+
+        base_angle = self._get_current_angle(motor_id)
+        target_angle = base_angle + delta_deg
+
+        # 更新输入框但屏蔽trace，避免重复排队
+        self.suppress_trace = True
+        if motor_id == 1:
+            self.yaw_target_var.set(f"{target_angle:.1f}")
+        else:
+            self.pitch_target_var.set(f"{target_angle:.1f}")
+        self.suppress_trace = False
+
+        self.command_queue.append((motor_id, target_angle))
+        widget = self.yaw_widgets if motor_id == 1 else self.pitch_widgets
+        if widget['control_status']:
+            widget['control_status'].config(text='JOG发送中...', fg='orange')
+        if not self.command_sending:
+            self.command_sending = True
+            self.root.after(0, self._process_command_queue)
+
+    def _get_current_angle(self, motor_id: int) -> float:
+        """返回当前角度缓存，若无数据则尝试读取输入框，最后回退0"""
+        if motor_id == 1:
+            cached = self.yaw_angle_deg
+            var = self.yaw_target_var
+        else:
+            cached = self.pitch_angle_deg
+            var = self.pitch_target_var
+
+        if cached is not None:
+            return cached
+        try:
+            return float(var.get().strip())
+        except Exception:
+            return 0.0
+
+    def _set_jog_buttons_state(self, state):
+        for btn in [
+            self.jog_yaw_minus_btn,
+            self.jog_yaw_plus_btn,
+            self.jog_pitch_minus_btn,
+            self.jog_pitch_plus_btn,
+        ]:
+            btn.config(state=state)
     
     def send_shutdown_command(self):
         """发送0x80关闭电机指令到所有电机"""
@@ -593,6 +779,9 @@ class MotorMonitorApp:
             self.close_port()
         else:
             self.stop_random_mode()
+        # 停止JOG循环
+        self.jog_release(1)
+        self.jog_release(2)
         self.root.destroy()
 
 

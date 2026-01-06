@@ -2,6 +2,7 @@
 from __future__ import annotations
 import threading
 import time
+import logging
 from typing import Optional, Dict, Any
 from rs485_comm import RS485Comm
 
@@ -26,6 +27,8 @@ class PTZController:
         self.yaw_id = yaw_id
         self.pitch_id = pitch_id
         self._comm = RS485Comm(port=port, baudrate=baudrate)
+        self._port = port
+        self._baudrate = baudrate
         self._poll_thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
         self._monitoring = False
@@ -34,6 +37,10 @@ class PTZController:
         self._yaw_status: Optional[Dict[str, Any]] = None
         self._pitch_status: Optional[Dict[str, Any]] = None
         self._status_lock = threading.Lock()
+        
+        # 错误计数器
+        self._error_count = 0
+        self._last_successful_read = time.time()
     
     @property
     def available(self) -> bool:
@@ -72,14 +79,47 @@ class PTZController:
     
     def _poll_loop(self, interval_s: float):
         """轮询循环（在后台线程中运行）"""
+        consecutive_errors = 0
+        max_consecutive_errors = 5
+        
         while not self._stop_evt.is_set():
-            # 读取YAW状态
-            yaw_status = self._comm.read_status(self.yaw_id)
-            pitch_status = self._comm.read_status(self.pitch_id)
-            
-            with self._status_lock:
-                self._yaw_status = yaw_status
-                self._pitch_status = pitch_status
+            try:
+                # 读取YAW状态
+                yaw_status = self._comm.read_status(self.yaw_id)
+                pitch_status = self._comm.read_status(self.pitch_id)
+                
+                # 检查读取结果
+                if yaw_status is None or pitch_status is None:
+                    consecutive_errors += 1
+                    self._error_count += 1
+                    logging.warning(f"监控线程读取失败 (连续{consecutive_errors}次): YAW={yaw_status is not None}, PITCH={pitch_status is not None}")
+                    
+                    # 如果连续失败多次，尝试重连
+                    if consecutive_errors >= max_consecutive_errors:
+                        logging.error(f"连续{consecutive_errors}次读取失败，尝试重新建立TCP连接...")
+                        try:
+                            self._comm.close()
+                            time.sleep(0.5)
+                            self._comm = RS485Comm(port=self._port, baudrate=self._baudrate)
+                            logging.info("TCP连接已重新建立")
+                            consecutive_errors = 0
+                        except Exception as e:
+                            logging.error(f"重新建立TCP连接失败: {e}")
+                else:
+                    # 读取成功
+                    with self._status_lock:
+                        self._yaw_status = yaw_status
+                        self._pitch_status = pitch_status
+                        self._last_successful_read = time.time()
+                    
+                    if consecutive_errors > 0:
+                        logging.info(f"监控线程恢复正常（之前连续失败{consecutive_errors}次）")
+                    consecutive_errors = 0
+                    
+            except Exception as e:
+                consecutive_errors += 1
+                self._error_count += 1
+                logging.error(f"监控线程异常 (连续{consecutive_errors}次): {e}")
             
             time.sleep(interval_s)
     
@@ -92,6 +132,16 @@ class PTZController:
         """获取PITCH轴最新状态（缓存）"""
         with self._status_lock:
             return self._pitch_status.copy() if self._pitch_status else None
+    
+    def get_monitoring_stats(self) -> Dict[str, Any]:
+        """获取监控统计信息"""
+        return {
+            'monitoring': self._monitoring,
+            'error_count': self._error_count,
+            'last_successful_read': self._last_successful_read,
+            'seconds_since_last_read': time.time() - self._last_successful_read,
+            'connection_available': self._comm.available
+        }
     
     def read_yaw_angle(self) -> Optional[float]:
         """

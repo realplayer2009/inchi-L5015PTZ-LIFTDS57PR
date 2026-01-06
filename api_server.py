@@ -175,14 +175,26 @@ def get_status():
             logging.error(f"获取状态失败: {error_msg}")
             return jsonify({"success": False, "error": error_msg, "code": 500}), 500
         
+        # 检查PTZ控制器是否初始化
+        if ptz_controller is None:
+            error_msg = "PTZ控制器未初始化"
+            logging.error(f"获取状态失败: {error_msg}")
+            return jsonify({"success": False, "error": error_msg, "code": 500}), 500
+        
         # 从缓存获取状态（由500ms轮询线程更新）
         yaw_status = ptz_controller.get_yaw_status()
         pitch_status = ptz_controller.get_pitch_status()
         
+        # 调试日志
+        logging.debug(f"yaw_status={yaw_status}, pitch_status={pitch_status}")
+        
         if yaw_status is None or pitch_status is None:
-            error_msg = "无法读取电机状态数据"
+            # 获取监控统计信息
+            stats = ptz_controller.get_monitoring_stats()
+            error_msg = f"无法读取电机状态数据 - YAW: {yaw_status is not None}, PITCH: {pitch_status is not None}"
             logging.error(f"获取状态失败: {error_msg}")
-            return jsonify({"success": False, "error": error_msg, "code": 500}), 500
+            logging.error(f"监控统计: {stats}")
+            return jsonify({"success": False, "error": error_msg, "code": 500, "stats": stats}), 500
         
         # 构造响应数据
         response = {
@@ -292,6 +304,27 @@ def health_check():
     })
 
 
+@app.route('/debug/monitoring', methods=['GET'])
+def debug_monitoring():
+    """
+    调试接口：获取监控线程统计信息
+    """
+    if ptz_controller is None:
+        return jsonify({"error": "PTZ控制器未初始化"}), 500
+    
+    stats = ptz_controller.get_monitoring_stats()
+    yaw_status = ptz_controller.get_yaw_status()
+    pitch_status = ptz_controller.get_pitch_status()
+    
+    return jsonify({
+        "monitoring_stats": stats,
+        "yaw_status_available": yaw_status is not None,
+        "pitch_status_available": pitch_status is not None,
+        "yaw_angle": yaw_status.get('angle_deg') if yaw_status else None,
+        "pitch_angle": pitch_status.get('angle_deg') if pitch_status else None
+    })
+
+
 def init_ptz_controller(port='192.168.25.78:502', yaw_id=1, pitch_id=2):
     """
     初始化PTZ控制器并启动监控线程
@@ -305,14 +338,35 @@ def init_ptz_controller(port='192.168.25.78:502', yaw_id=1, pitch_id=2):
         logging.info(f"初始化PTZ控制器: port={port}, yaw_id={yaw_id}, pitch_id={pitch_id}")
         ptz_controller = PTZController(port=port, yaw_id=yaw_id, pitch_id=pitch_id)
         
-        # 启动500ms轮询监控线程
-        ptz_controller.start_monitoring(interval_ms=500)
+        # 检查TCP连接是否可用
+        if not ptz_controller.available:
+            error_msg = f"无法连接到设备: {port}"
+            logging.error(error_msg)
+            serial_error_flag = True
+            raise Exception(error_msg)
         
-        # 等待首次轮询完成
-        time.sleep(1.0)
+        logging.info(f"TCP连接成功: {port}")
+        
+        # 启动200ms轮询监控线程
+        ptz_controller.start_monitoring(interval_ms=200)
+        logging.info("监控线程已启动（200ms轮询间隔）")
+        
+        # 等待首次轮询完成（增加等待时间到3秒，确保至少轮询6次）
+        logging.info("等待首次轮询数据...")
+        for i in range(30):  # 最多等待3秒（30 * 100ms）
+            time.sleep(0.1)
+            yaw_status = ptz_controller.get_yaw_status()
+            pitch_status = ptz_controller.get_pitch_status()
+            if yaw_status is not None and pitch_status is not None:
+                logging.info(f"首次轮询成功（耗时 {(i+1)*100}ms）")
+                logging.info(f"YAW: {yaw_status}, PITCH: {pitch_status}")
+                break
+        else:
+            # 3秒后仍未获得数据
+            logging.warning("3秒后仍未获得电机状态数据，可能设备未响应或TCP连接异常")
         
         serial_error_flag = False
-        logging.info("PTZ控制器初始化成功，监控线程已启动（500ms轮询间隔）")
+        logging.info("PTZ控制器初始化成功")
         
     except Exception as e:
         serial_error_flag = True
@@ -331,8 +385,8 @@ def main():
                        help='YAW电机ID (默认: 1)')
     parser.add_argument('--pitch-id', type=int, default=2,
                        help='PITCH电机ID (默认: 2)')
-    parser.add_argument('--host', type=str, default='127.0.0.1',
-                       help='监听地址 (默认: 127.0.0.1)')
+    parser.add_argument('--host', type=str, default='0.0.0.0',
+                       help='监听地址 (默认: 0.0.0.0 - 支持远程访问)')
     parser.add_argument('--port-num', type=int, default=50278,
                        help='监听端口 (默认: 50278)')
     
@@ -364,6 +418,7 @@ def main():
     logging.info(f"  POST /stop         - 停止所有电机运动 (0xCD广播指令)")
     logging.info(f"  POST /shutdown     - 关闭所有电机 (0xCD广播指令)")
     logging.info(f"  GET  /health       - 健康检查")
+    logging.info(f"  GET  /debug/monitoring - 监控线程调试信息")
     logging.info(f"角度限制: YAW={YAW_MIN}°~{YAW_MAX}°, PITCH={PITCH_MIN}°~{PITCH_MAX}°")
     
     try:
